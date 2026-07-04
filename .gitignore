@@ -1,0 +1,8 @@
+node_modules/
+dist/
+build/
+*.log
+.env
+backend/prisma/*.db
+backend/prisma/*.db-journal
+.DS_Store

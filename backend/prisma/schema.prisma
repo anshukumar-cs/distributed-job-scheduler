@@ -1,0 +1,213 @@
+// Distributed Job Scheduler - Database Schema
+// Provider is SQLite for zero-setup local development.
+// Switch `provider` to "postgresql" and `url` to a Postgres connection
+// string for production use — the schema itself is portable.
+//
+// NOTE ON ENUMS: SQLite's Prisma connector does not support native `enum`
+// types, so every "enum-like" field below (role, status, strategy, kind...)
+// is modeled as a plain String with a documented set of allowed values and
+// a sensible @default. If you switch to Postgres, you can optionally
+// convert these back to real `enum` blocks for stronger DB-level validation
+// — the application code only ever compares against the string literals
+// listed in each comment, so either representation works with zero code
+// changes.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Identity
+// ---------------------------------------------------------------------------
+
+model User {
+  id             String       @id @default(uuid())
+  email          String       @unique
+  passwordHash   String
+  name           String
+  role           String       @default("MEMBER") // ADMIN | MEMBER | VIEWER
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  organizationId String
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  @@index([organizationId])
+}
+
+model Organization {
+  id        String    @id @default(uuid())
+  name      String
+  createdAt DateTime  @default(now())
+  users     User[]
+  projects  Project[]
+}
+
+// ---------------------------------------------------------------------------
+// Projects & Queues
+// ---------------------------------------------------------------------------
+
+model Project {
+  id             String       @id @default(uuid())
+  name           String
+  description    String?
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  organizationId String
+  queues         Queue[]
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  @@index([organizationId])
+}
+
+model Queue {
+  id               String       @id @default(uuid())
+  name             String
+  project          Project      @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  projectId        String
+  priority         Int          @default(0) // higher = served first
+  concurrencyLimit Int          @default(5)  // max jobs running at once for this queue
+  isPaused         Boolean      @default(false)
+  retryPolicy      RetryPolicy? @relation(fields: [retryPolicyId], references: [id])
+  retryPolicyId    String?
+  jobs             Job[]
+  createdAt        DateTime     @default(now())
+  updatedAt        DateTime     @updatedAt
+
+  @@unique([projectId, name])
+  @@index([projectId])
+}
+
+// ---------------------------------------------------------------------------
+// Retry policy (reusable, attachable to a queue or overridden per job)
+// ---------------------------------------------------------------------------
+
+model RetryPolicy {
+  id          String   @id @default(uuid())
+  name        String
+  strategy    String   @default("EXPONENTIAL") // FIXED | LINEAR | EXPONENTIAL
+  maxAttempts Int      @default(5)
+  baseDelayMs Int      @default(1000)   // initial delay
+  maxDelayMs  Int      @default(60000)  // cap for backoff growth
+  multiplier  Float    @default(2.0)    // used by EXPONENTIAL; ignored otherwise
+  queues      Queue[]
+  jobs        Job[]
+  createdAt   DateTime @default(now())
+}
+
+// ---------------------------------------------------------------------------
+// Jobs
+// ---------------------------------------------------------------------------
+
+model Job {
+  id             String         @id @default(uuid())
+  queue          Queue          @relation(fields: [queueId], references: [id], onDelete: Cascade)
+  queueId        String
+  type           String         // logical job/task name, maps to a handler
+  payload        String         // JSON-encoded arguments
+  jobKind        String         @default("IMMEDIATE") // IMMEDIATE | DELAYED | SCHEDULED | RECURRING | BATCH
+  status         String         @default("QUEUED")    // QUEUED | SCHEDULED | CLAIMED | RUNNING | COMPLETED | FAILED | RETRYING | DEAD_LETTER | CANCELLED
+  priority       Int            @default(0)
+  batchId        String?        // groups jobs created together as a batch
+  cronExpression String?        // set when jobKind = RECURRING
+  scheduledFor   DateTime?      // set for DELAYED / SCHEDULED jobs
+  nextRunAt      DateTime?      // computed next execution time (recurring/delayed)
+  attempts       Int            @default(0)
+  maxAttempts    Int?           // overrides the queue's retry policy if set
+  retryPolicy    RetryPolicy?   @relation(fields: [retryPolicyId], references: [id])
+  retryPolicyId  String?
+  idempotencyKey String?        @unique
+  claimedBy      String?        // worker id
+  claimedAt      DateTime?
+  lockVersion    Int            @default(0) // used for optimistic-lock / atomic claim
+  startedAt      DateTime?
+  completedAt    DateTime?
+  lastError      String?
+  result         String?        // JSON-encoded result of last successful execution
+  executions     JobExecution[]
+  logs           JobLog[]
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+
+  @@index([queueId, status, priority])
+  @@index([status, nextRunAt])
+  @@index([batchId])
+}
+
+// Every attempt at running a job gets its own execution record —
+// this is what powers retry history / execution metrics in the dashboard.
+model JobExecution {
+  id         String    @id @default(uuid())
+  job        Job       @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  jobId      String
+  attempt    Int
+  worker     Worker?   @relation(fields: [workerId], references: [id])
+  workerId   String?
+  status     String    // RUNNING | SUCCESS | FAILURE
+  startedAt  DateTime  @default(now())
+  finishedAt DateTime?
+  durationMs Int?
+  error      String?
+  output     String?
+
+  @@index([jobId])
+  @@index([workerId])
+}
+
+model JobLog {
+  id        String   @id @default(uuid())
+  job       Job      @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  jobId     String
+  level     String   @default("info")
+  message   String
+  createdAt DateTime @default(now())
+
+  @@index([jobId])
+}
+
+// ---------------------------------------------------------------------------
+// Workers
+// ---------------------------------------------------------------------------
+
+model Worker {
+  id          String            @id @default(uuid())
+  hostname    String
+  pid         Int
+  status      String            @default("ONLINE") // ONLINE | DRAINING | OFFLINE
+  concurrency Int               @default(5)
+  startedAt   DateTime          @default(now())
+  lastSeenAt  DateTime          @default(now())
+  heartbeats  WorkerHeartbeat[]
+  executions  JobExecution[]
+}
+
+model WorkerHeartbeat {
+  id         String   @id @default(uuid())
+  worker     Worker   @relation(fields: [workerId], references: [id], onDelete: Cascade)
+  workerId   String
+  activeJobs Int      @default(0)
+  cpuLoad    Float?
+  memoryMb   Float?
+  createdAt  DateTime @default(now())
+
+  @@index([workerId])
+}
+
+// ---------------------------------------------------------------------------
+// Dead Letter Queue — permanently failed jobs land here for manual inspection
+// ---------------------------------------------------------------------------
+
+model DeadLetterJob {
+  id            String   @id @default(uuid())
+  originalJobId String   @unique
+  queueId       String
+  type          String
+  payload       String
+  attempts      Int
+  lastError     String
+  movedAt       DateTime @default(now())
+}
